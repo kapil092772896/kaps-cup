@@ -9,8 +9,8 @@
  *    PROXY_TOKEN       (optional) - set karoge to sirf wahi client use kar sakega
  *                      (Claude Code me ANTHROPIC_AUTH_TOKEN = PROXY_TOKEN)
  *    TARGET_MODEL      default llama-3.3-70b-versatile
- *    FAST_MODEL        default llama-3.1-8b-instant   (haiku/background calls)
- *    FALLBACK_MODELS   default llama-3.1-8b-instant   (comma separated)
+ *    FAST_MODEL        default openai/gpt-oss-20b   (haiku/background calls)
+ *    FALLBACK_MODELS   default openai/gpt-oss-20b   (comma separated)
  *    ALLOWED_TOOLS     default Bash,Read,Write,Edit,Glob,Grep,LS
  *    HISTORY_CHARS     default 16000  (Groq ko bheji jaane wali history ka budget)
  *    TOOL_RESULT_CHARS default 2500
@@ -189,8 +189,8 @@ function cfg(env) {
   const list = (v, d) => String(v ?? d).split(",").map((s) => s.trim()).filter(Boolean);
   return {
     mainModel: env.TARGET_MODEL || "llama-3.3-70b-versatile",
-    fastModel: env.FAST_MODEL || "llama-3.1-8b-instant",
-    fallbackModels: list(env.FALLBACK_MODELS, "llama-3.1-8b-instant"),
+    fastModel: env.FAST_MODEL || "openai/gpt-oss-20b",
+    fallbackModels: list(env.FALLBACK_MODELS, "openai/gpt-oss-20b"),
     allowedTools: new Set(list(env.ALLOWED_TOOLS, "Bash,Read,Write,Edit,Glob,Grep,LS")),
     workspaceDirs: list(env.WORKSPACE_DIRS, "project,projects,htdocs,www"),
     maxOut: num(env.MAX_OUTPUT_TOKENS, 6000),
