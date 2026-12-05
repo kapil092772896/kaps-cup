@@ -12,9 +12,15 @@
  *    GROQ_API_KEYS     "k1,k2,k3"  (rotation)      | fallback: GROQ_API_KEY
  *    PROXY_TOKEN       (optional) client auth: Claude Code me ANTHROPIC_AUTH_TOKEN = PROXY_TOKEN
  *    ADMIN_TOKEN       (optional) /proxy/* ke liye alag token (na ho to PROXY_TOKEN use hota hai)
- *    MODEL_POOL        default openai/gpt-oss-120b,qwen/qwen3.8-27b,llama-3.3-70b-versatile,openai/gpt-oss-20b
- *                      (priority order; set karoge to TARGET_MODEL ignore hota hai)
- *    TARGET_MODEL      sirf tab use hota hai jab MODEL_POOL set na ho
+ *    models.json       (src/models.json) models ki list + tpm limits: yahin se add/remove karo
+ *    MODEL_POOL        optional env override (comma list of refs) - models.json par bhaari
+ *    <PROVIDER>_API_KEYS  OPENROUTER_API_KEYS, NVIDIA_API_KEYS, CEREBRAS_API_KEYS, MISTRAL_API_KEYS,
+ *                      SAMBANOVA_API_KEYS (comma list). Key na ho to us provider ke models skip.
+ *    ALLOW_PAID        "1" = models.json ke paid:true models chalu
+ *    BALANCE_PCT       default 50 (models.json me bhi) - har model ko pehle itne % tak hi use karo
+ *    MAX_HOPS          default 12 (ek request me max kitne model/key combos try honge)
+ *    CATALOG_TTL_MS    default 3600000 (provider /models list ka cache)
+ *    TARGET_MODEL      ab ignore hota hai (order models.json se); per-request header X-Target-Model chalta hai
  *    FAST_MODEL        default openai/gpt-oss-20b   (haiku/background calls)
  *    FALLBACK_MODELS   extra fallback models (comma separated, pool ke baad)
  *    MODEL_NO_TOOLS    comma list: jin models ko tool requests me skip karna hai
@@ -41,7 +47,9 @@
  * =====================================================================
  */
 
-const VERSION = "3.0.0";
+import MODEL_FILE from "./models.json";
+
+const VERSION = "3.2.0";
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -153,6 +161,7 @@ const ST = {
   combos: new Map(),    // "model|keyId" -> stats
   badKeys: new Map(),   // keyId -> until   (401/403)
   badModels: new Map(), // model -> until   (not found / decommissioned)
+  cat: new Map(),       // provider -> {ids:Set, at}  (live /models catalog)
   tpm: new Map(),       // model -> tokens/min limit (429 se seekha)
   g: { total: 0, ok: 0, fail: 0, fallbacks: 0, lastSwitch: null, activeModel: null, ms: 0, inTok: 0, outTok: 0, started: Date.now() },
   inflight: 0, kvAt: 0, dirty: false,
@@ -165,11 +174,53 @@ const maskKey = (k, i) => `k${i + 1}…${String(k).slice(-4)}`;
 const numOrNull = (v) => (v !== null && v !== undefined && v !== "" && Number.isFinite(+v) ? +v : null);
 const iso = (t) => (t ? new Date(t).toISOString() : null);
 
-function getKeys(env, clientKey) {
-  const keys = [...String(env.GROQ_API_KEYS || "").split(","), env.GROQ_API_KEY || ""].map((s) => s.trim()).filter(Boolean);
-  const uniq = [...new Set(keys)];
-  if (!uniq.length && !env.PROXY_TOKEN && clientKey) uniq.push(clientKey);
-  return uniq;
+function getKeysBy(env, clientKey, C) {
+  const out = {};
+  for (const [p, def] of Object.entries(C.providers)) {
+    const ks = (def.keys || []).flatMap((n) => String(env[n] || "").split(",")).map((s) => s.trim()).filter(Boolean);
+    const uniq = [...new Set(ks)];
+    if (p === "groq" && !uniq.length && !env.PROXY_TOKEN && clientKey) uniq.push(clientKey);
+    if (uniq.length) out[p] = uniq;
+  }
+  return out;
+}
+const kidsOf = (keysBy) => Object.fromEntries(Object.entries(keysBy).map(([p, ks]) => [p, ks.map((k, i) => `${p}#${maskKey(k, i)}`)]));
+const mm = (C, ref) => C.modelMeta.get(ref) || { provider: "groq", id: ref, ref };
+const countKeys = (keysBy) => Object.values(keysBy).reduce((n, k) => n + k.length, 0);
+
+// provider key hai + (catalog mila hai to) model catalog me hai
+function usableRefs(C, keysBy) {
+  return C.modelPool.filter((ref) => {
+    const m = mm(C, ref);
+    if (!keysBy[m.provider]?.length) return false;
+    const cat = ST.cat.get(m.provider);
+    return !(cat && cat.ids.size && !cat.ids.has(m.id));
+  });
+}
+// provider ki live model list (1 ghanta cache) - galat/band model IDs apne aap skip
+async function ensureCatalogs(C, keysBy) {
+  const now = Date.now();
+  const jobs = [];
+  for (const [p, ks] of Object.entries(keysBy)) {
+    const def = C.providers[p];
+    if (!def?.models_url) continue;
+    const cur = ST.cat.get(p);
+    if (cur && now - cur.at < C.catalogTtlMs) continue;
+    jobs.push((async () => {
+      const ctl = new AbortController();
+      const t = setTimeout(() => ctl.abort(), 3500);
+      try {
+        const r = await fetch(def.models_url, { headers: { Authorization: `Bearer ${ks[0]}` }, signal: ctl.signal });
+        if (!r.ok) throw new Error("catalog " + r.status);
+        const j = await r.json();
+        const ids = new Set((j.data || j.models || []).map((m) => m.id || m.name).filter(Boolean));
+        ST.cat.set(p, { ids, at: ids.size ? Date.now() : Date.now() - C.catalogTtlMs + 300000 });
+      } catch {
+        ST.cat.set(p, { ids: cur?.ids || new Set(), at: Date.now() - C.catalogTtlMs + 300000 }); // 5 min baad retry
+      } finally { clearTimeout(t); }
+    })());
+  }
+  if (jobs.length) await Promise.all(jobs);
 }
 
 function combo(model, kid) {
@@ -237,14 +288,19 @@ async function kvSave(env) {
   try { await env.HEALTH_KV.put(KV_KEY, JSON.stringify(out), { expirationTtl: 3600 }); } catch {}
 }
 
-// available (model,key) combos, priority order. Keys of one model: healthiest + least recently used first.
-function pickCombos({ models, kids, C, needTools, skip }) {
+// available (model,key) combos. Tier A = jinka usage < balance% (best-first), Tier B = baaki (kam used pehle).
+// Is tarah best model pehle 50% tak bharta hai, phir agla model, sab 50% ke baad hi 100% tak jaate hain.
+function pickCombos({ models, kidsBy, C, needTools, skip }) {
   const now = Date.now();
-  const out = [];
+  const A = [], Bt = [];
   for (const model of models) {
+    const prov = mm(C, model).provider;
+    const kids = kidsBy[prov] || [];
+    if (!kids.length) continue;
     if (ST.badModels.get(model) > now) continue;
     if (needTools && C.noToolModels.has(model)) continue;
     if (skip.has("m:" + model)) continue;
+    const tpm = tpmOf(model, C);
     const list = [];
     kids.forEach((kid, ki) => {
       if (ST.badKeys.get(kid) > now) return;
@@ -252,12 +308,15 @@ function pickCombos({ models, kids, C, needTools, skip }) {
       if (c.until > now || skip.has(c.id)) return;
       const fresh = now - c.remAt < 20000;
       const low = fresh && ((c.remTok !== null && c.remTok < 300) || (c.remReq !== null && c.remReq <= 0));
-      list.push({ model, ki, c, low });
+      const rem = tpm ? remainingTok(model, c, C) : null;
+      const frac = tpm && rem !== null ? Math.max(0, 1 - rem / tpm) : 0;
+      list.push({ model, prov, ki, c, low, frac });
     });
-    list.sort((a, b) => (a.low - b.low) || (a.c.fails - b.c.fails) || (a.c.lastUsed - b.c.lastUsed));
-    out.push(...list);
+    list.sort((a, b) => (a.low - b.low) || (a.c.fails - b.c.fails) || (a.frac - b.frac) || (a.c.lastUsed - b.c.lastUsed));
+    for (const x of list) (x.frac < C.balance ? A : Bt).push(x);
   }
-  return out;
+  Bt.sort((x, y) => x.frac - y.frac);
+  return [...A, ...Bt];
 }
 
 function modelState(model, kids) {
@@ -270,6 +329,18 @@ function modelState(model, kids) {
   if (states.includes("RECOVERING")) return "RECOVERING";
   if (states.includes("BUSY")) return "BUSY";
   return states.includes("RATE_LIMITED") ? "RATE_LIMITED" : "UNAVAILABLE";
+}
+
+const tpmOf = (model, C) => ST.tpm.get(model) ?? C.modelMeta.get(model)?.tpm ?? C.providers[mm(C, model).provider]?.tpm ?? null;
+// is combo me abhi ek minute ke kitne tokens bache hain (header/429 se seekha + refill ka andaza)
+function remainingTok(model, c, C) {
+  const tpm = tpmOf(model, C);
+  if (c.remTok !== null && c.remAt) {
+    const age = (Date.now() - c.remAt) / 1000;
+    if (!tpm) return age < 20 ? c.remTok : null;
+    return Math.min(tpm, c.remTok + (tpm / 60) * age);
+  }
+  return tpm;
 }
 
 const fmtK = (n) => {
@@ -321,24 +392,33 @@ function adminAuth(request, env, url) {
   return d === 0 ? 200 : 401;
 }
 
-function statusReport(C, keys) {
+function statusReport(C, keysBy) {
   const now = Date.now();
-  const kids = keys.map(maskKey);
-  const pool = C.modelPool;
+  const kidsBy = kidsOf(keysBy);
+  const pool = usableRefs(C, keysBy);
   const rows = pool.map((m) => {
+    const kids = kidsBy[mm(C, m).provider];
     const cs = kids.map((k) => combo(m, k));
     const until = Math.max(0, ...cs.map((c) => c.until));
-    return { model: m, state: modelState(m, kids), cooldown_remaining_s: until > now && modelState(m, kids) !== "AVAILABLE" ? Math.ceil((until - now) / 1000) : 0 };
+    const st = modelState(m, kids);
+    const tpm = tpmOf(m, C);
+    const rem = tpm ? Math.round(Math.min(...cs.map((c) => remainingTok(m, c, C) ?? tpm))) : null;
+    return { model: m, state: st, used_pct: tpm && rem !== null ? Math.round((1 - rem / tpm) * 100) : null, cooldown_remaining_s: until > now && st !== "AVAILABLE" ? Math.ceil((until - now) / 1000) : 0 };
   });
   const avail = rows.filter((r) => r.state === "AVAILABLE" || r.state === "BUSY" || r.state === "RECOVERING").map((r) => r.model);
+  const total = countKeys(keysBy);
   return {
     version: VERSION,
     note: "Counters ek Worker isolate ke hain (restart/naye isolate par reset). Cooldowns HEALTH_KV se share hote hain agar bind kiya ho.",
     uptime_s: Math.round((now - ST.g.started) / 1000),
     active_model: ST.g.activeModel,
+    models_in_file: C.modelPool.length,
+    usable_models: pool.length,
     available_models: avail,
     cooldown_models: rows.filter((r) => !avail.includes(r.model)),
-    api_keys: { total: kids.length, available: kids.filter((k) => !(ST.badKeys.get(k) > now)).length },
+    balance_pct: Math.round(C.balance * 100),
+    providers: Object.fromEntries(Object.entries(keysBy).map(([p, ks]) => [p, { keys: ks.length, models: pool.filter((m) => mm(C, m).provider === p).length, catalog: ST.cat.get(p)?.ids.size ? "verified" : "unknown" }])),
+    api_keys: { total, available: Object.values(kidsBy).flat().filter((k) => !(ST.badKeys.get(k) > now)).length },
     requests: { total: ST.g.total, successful: ST.g.ok, failed: ST.g.fail, inflight: ST.inflight },
     fallback_count: ST.g.fallbacks,
     last_model_switch: ST.g.lastSwitch,
@@ -347,22 +427,31 @@ function statusReport(C, keys) {
     kv_persistence: !!C.hasKv,
   };
 }
-function modelsReport(C, keys) {
+function modelsReport(C, keysBy, all) {
   const now = Date.now();
-  const kids = keys.map(maskKey);
+  const kidsBy = kidsOf(keysBy);
+  const pool = usableRefs(C, keysBy);
+  const refs = all ? C.modelPool : pool;
   return {
-    models: C.modelPool.map((m, i) => ({
-      priority: i + 1, model: m, state: modelState(m, kids), tools_enabled: !C.noToolModels.has(m),
-      keys: kids.map((k) => {
-        const c = combo(m, k);
-        return {
-          key: k, state: ST.badKeys.get(k) > now ? "UNAVAILABLE" : comboState(c, now),
-          total: c.total, ok: c.ok, failed: c.fail, rate_limited: c.rl, avg_ms: c.avgMs,
-          last_ok: c.lastOk, cooldown_until: c.until > now ? iso(c.until) : null,
-          remaining_tokens: c.remTok, remaining_requests: c.remReq, last_error: c.lastError || null,
-        };
-      }),
-    })),
+    in_file: C.modelPool.length, usable: pool.length,
+    models: refs.map((m, i) => {
+      const meta = mm(C, m);
+      const kids = kidsBy[meta.provider] || [];
+      return {
+        priority: i + 1, model: m, provider: meta.provider, score: meta.score ?? null,
+        usable: pool.includes(m), tools_enabled: !C.noToolModels.has(m),
+        state: kids.length ? modelState(m, kids) : "NO_KEY",
+        keys: kids.map((k) => {
+          const c = combo(m, k);
+          return {
+            key: k, state: ST.badKeys.get(k) > now ? "UNAVAILABLE" : comboState(c, now),
+            total: c.total, ok: c.ok, failed: c.fail, rate_limited: c.rl, avg_ms: c.avgMs,
+            last_ok: c.lastOk, cooldown_until: c.until > now ? iso(c.until) : null,
+            remaining_tokens: c.remTok, remaining_requests: c.remReq, last_error: c.lastError || null,
+          };
+        }),
+      };
+    }),
   };
 }
 
@@ -379,16 +468,17 @@ export default {
 
     // ---- diagnostics ----
     if (path === "/health") {
-      const keys = getKeys(env, "");
-      return json({ status: "ok", service: "kaps-cup", version: VERSION, models: C.modelPool.length, api_keys: keys.length, time: new Date().toISOString() });
+      const kb = getKeysBy(env, "", C);
+      return json({ status: "ok", service: "kaps-cup", version: VERSION, models: C.modelPool.length, providers: Object.keys(kb), api_keys: countKeys(kb), time: new Date().toISOString() });
     }
     if (path === "/proxy/status" || path === "/proxy/models") {
       const a = adminAuth(request, env, url);
       if (a === 403) return anthropicError("Admin endpoints disabled: set ADMIN_TOKEN or PROXY_TOKEN.", 403);
       if (a !== 200) return anthropicError("Invalid admin token.", 401);
       await kvLoad(env);
-      const keys = getKeys(env, "");
-      return json(path === "/proxy/status" ? statusReport(C, keys) : modelsReport(C, keys));
+      const kb = getKeysBy(env, "", C);
+      await ensureCatalogs(C, kb);
+      return json(path === "/proxy/status" ? statusReport(C, kb) : modelsReport(C, kb, url.searchParams.get("all") === "1"));
     }
 
     // /v1/models and /v1/models/:id  (Claude Code model validation)
@@ -413,8 +503,8 @@ export default {
       return anthropicError("Invalid proxy token.", 401);
     }
 
-    const keys = getKeys(env, clientKey);
-    if (!keys.length) return anthropicError("GROQ_API_KEY missing in Worker secrets.", 401);
+    const keys = getKeysBy(env, clientKey, C);
+    if (!countKeys(keys)) return anthropicError("No provider API key found (GROQ_API_KEYS / OPENROUTER_API_KEYS / ... missing in Worker secrets).", 401);
 
     let body;
     try { body = await request.json(); } catch { return anthropicError("Invalid JSON body.", 400); }
@@ -428,6 +518,7 @@ export default {
 
     sweep();
     await kvLoad(env);
+    await ensureCatalogs(C, keys);
 
     const requestedModel = body.model || "claude-3-5-sonnet-20241022";
     const targetOverride = request.headers.get("X-Target-Model") || "";
@@ -465,13 +556,33 @@ export default {
 function cfg(env) {
   const num = (v, d) => (v !== undefined && v !== null && v !== "" && Number.isFinite(+v) ? +v : d);
   const list = (v, d) => String(v ?? d).split(",").map((s) => s.trim()).filter(Boolean);
-  const pool = [...new Set(list(env.MODEL_POOL, DEFAULT_POOL))];
+  const providers = MODEL_FILE?.providers && Object.keys(MODEL_FILE.providers).length
+    ? MODEL_FILE.providers
+    : { groq: { url: GROQ_URL, models_url: "https://api.groq.com/openai/v1/models", keys: ["GROQ_API_KEYS", "GROQ_API_KEY"] } };
+  const all = (Array.isArray(MODEL_FILE?.models) ? MODEL_FILE.models : [])
+    .filter((m) => m && m.id && providers[m.provider || "groq"])
+    .map((m, i) => {
+      const provider = m.provider || "groq";
+      return { ...m, provider, order: i, ref: provider === "groq" ? m.id : `${provider}:${m.id}` };
+    });
+  const allowPaid = env.ALLOW_PAID === "1";
+  const on = all.filter((m) => m.enabled !== false || (allowPaid && m.paid));
+  const sorted = [...on].sort((a, b) => (b.score || 0) - (a.score || 0) || a.order - b.order);
+  const base = env.MODEL_POOL ? list(env.MODEL_POOL, "") : sorted.length ? sorted.map((m) => m.ref) : list(undefined, DEFAULT_POOL);
+  const pool = [...new Set(base)];
+  const meta = new Map(all.map((m) => [m.ref, m]));
+  const noTools = new Set([...list(env.MODEL_NO_TOOLS, ""), ...all.filter((m) => m.tools === false).map((m) => m.ref)]);
   return {
+    providers,
     modelPool: pool,
-    mainModel: env.MODEL_POOL ? pool[0] : env.TARGET_MODEL || pool[0],
+    modelMeta: meta,
+    mainModel: pool[0],
+    balance: Math.min(1, Math.max(0.05, num(env.BALANCE_PCT, MODEL_FILE?.balance_pct ?? 50) / 100)),
+    maxHops: num(env.MAX_HOPS, 12),
+    catalogTtlMs: num(env.CATALOG_TTL_MS, 3600000),
     fastModel: env.FAST_MODEL || "openai/gpt-oss-20b",
     fallbackModels: list(env.FALLBACK_MODELS, ""),
-    noToolModels: new Set(list(env.MODEL_NO_TOOLS, "")),
+    noToolModels: noTools,
     allowedTools: new Set(list(env.ALLOWED_TOOLS, "Bash,Read,Write,Edit,Glob,Grep,LS")),
     workspaceDirs: list(env.WORKSPACE_DIRS, "project,projects,htdocs,www"),
     maxOut: num(env.MAX_OUTPUT_TOKENS, 6000),
@@ -638,8 +749,10 @@ async function runProxy({ body, env, C, keys, requestedModel, targetOverride, si
   const isHaiku = /haiku/i.test(requestedModel);
   const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
   const mainModel = targetOverride || C.mainModel;
-  const chosen = isHaiku ? C.fastModel : mainModel;
-  const models = [...new Set([chosen, ...C.modelPool, ...C.fallbackModels])];
+  const usable = usableRefs(C, keys);
+  const want = isHaiku ? C.fastModel : mainModel;
+  const chosen = targetOverride || (usable.includes(want) ? want : usable[0] || want);
+  const models = [...new Set([chosen, ...usable, ...C.fallbackModels])];
   const maxTokens = Math.min(Number(body.max_tokens) || C.maxOut, C.maxOut);
 
   if (!hasTools) return plainChat({ msgs, rawSys, C, keys, models, maxTokens, body, signal });
@@ -1296,19 +1409,24 @@ function parseFailedGeneration(fg, names) {
 
 const MODEL_GONE_RE = /(model[^.]{0,60}(not found|does not exist|decommission|deprecated|not supported|no access|not available))|(decommission)|model_not_found/i;
 
-async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, temperature, signal }) {
+async function groqChat({ C, keys: keysBy, models, build, tools, toolChoice, maxTokens, temperature, signal }) {
   const deadline = Date.now() + C.maxWaitMs;
   const toolNames = (tools || []).map((t) => t.function.name);
   const needTools = !!(tools?.length && toolChoice !== "none");
-  const kids = keys.map(maskKey);
+  const kidsBy = kidsOf(keysBy);
+  let hops = 0;
   const skip = new Set();           // combos / models skipped for THIS request
   const seen = { rl: 0, auth: 0, other: 0 };
   let scale = 1, nudge = null, last = null, noParallel = false, holds = 0, guard = 0;
+  const capIds = [];            // capacity ki wajah se is request me chhode gaye combos
+  const capWaits = new Map();   // id -> ms jab tak itne tokens wapas aa jayen
+  const toolsLen = needTools ? JSON.stringify(tools).length : 0;
   const intended = models[0];
 
-  while (guard++ < 60) {
+  while (guard++ < 400) {
     if (signal?.aborted) throw new ProxyError(499, "Client closed request", "api_error");
-    const cands = pickCombos({ models, kids, C, needTools, skip });
+    if (hops >= C.maxHops) break;
+    const cands = pickCombos({ models, kidsBy, C, needTools, skip });
 
     if (!cands.length) {
       // sab combos cooldown me: controlled wait (max 1 baar), infinite loop nahi
@@ -1317,7 +1435,7 @@ async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, 
       for (const m of models) {
         if (skip.has("m:" + m) || (needTools && C.noToolModels.has(m))) continue;
         const gone = ST.badModels.get(m) > now ? ST.badModels.get(m) - now : 0;
-        for (const kid of kids) {
+        for (const kid of kidsBy[mm(C, m).provider] || []) {
           const c = combo(m, kid);
           if (skip.has(c.id)) continue;
           const bk = ST.badKeys.get(kid) > now ? ST.badKeys.get(kid) - now : 0;
@@ -1325,16 +1443,19 @@ async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, 
           if (w > 0) soon = Math.min(soon, w);
         }
       }
-      if (holds < 1 && soon !== Infinity && now + soon < deadline) {
+      for (const w of capWaits.values()) soon = Math.min(soon, w);
+      if (holds < 2 && soon !== Infinity && now + soon < deadline) {
         holds++;
         await sleep(soon + 100 + Math.random() * 150);
+        for (const id of capIds) skip.delete(id);
+        capIds.length = 0; capWaits.clear();
         continue;
       }
       // kyun koi combo nahi bacha? (rate limit / down / bad key) -> sahi error type ke liye
       for (const m of models) {
         if (skip.has("m:" + m)) continue;
         if (ST.badModels.get(m) > now) { seen.other++; continue; }
-        for (const kid of kids) {
+        for (const kid of kidsBy[mm(C, m).provider] || []) {
           if (ST.badKeys.get(kid) > now) { seen.auth++; continue; }
           const c = combo(m, kid);
           if (c.until > now) { if (c.reason === "rl") seen.rl++; else seen.other++; if (!last) last = { status: c.reason === "rl" ? 429 : 503, message: c.lastError || "cooldown active", retryAfter: soon === Infinity ? null : soon }; }
@@ -1343,22 +1464,45 @@ async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, 
       break;
     }
 
-    const { model, ki, c } = cands[0];
-    const key = keys[ki], kid = kids[ki];
+    const { model, prov, ki, c } = cands[0];
+    const meta0 = mm(C, model), pdef = C.providers[prov];
+    const key = keysBy[prov][ki], kid = kidsBy[prov][ki];
     let advance = false, tRetries = 0, formatFix = 0;
 
     for (let attempt = 0; attempt < C.maxAttempts && !advance; attempt++) {
       if (signal?.aborted) throw new ProxyError(499, "Client closed request", "api_error");
-      const messages = build(scale, nudge);
-      const tpm = ST.tpm.get(model);
-      const capTok = tpm ? Math.max(512, Math.min(maxTokens, Math.floor(tpm * 0.35))) : maxTokens;
-      const payload = { model, messages, temperature: attempt > 1 ? 0 : temperature, max_tokens: capTok };
+      const tpm = tpmOf(model, C);
+      let outCap = tpm ? Math.max(512, Math.min(maxTokens, Math.floor(tpm * 0.35))) : maxTokens;
+      let useScale = scale;
+      let messages = build(useScale, nudge);
+      const estIn = () => Math.ceil((JSON.stringify(messages).length + toolsLen) / 3.2) + 50;
+      // ---- PRE-CHECK: request bhejne se pehle dekho ki is model me itne token bache hain ya nahi ----
+      const rem = remainingTok(model, c, C);
+      if (rem !== null) {
+        for (let t = 0; t < 6 && estIn() + outCap > rem && useScale >= 0.3; t++) {
+          const room = rem - estIn();
+          if (room >= 700) outCap = Math.min(outCap, Math.floor(room));      // pehle output chhota karo
+          else { outCap = Math.min(outCap, 700); useScale *= 0.7; messages = build(useScale, nudge); } // phir history
+        }
+        const need = estIn() + outCap;
+        if (need > rem) {
+          const waitMs = tpm ? Math.ceil(((need - rem) / (tpm / 60)) * 1000) + 300 : 8000;
+          skip.add(c.id); capIds.push(c.id); capWaits.set(c.id, waitMs);
+          seen.rl++;
+          last = { status: 429, message: `${model}: ~${Math.floor(rem)} tokens left this minute, request needs ~${need}`, retryAfter: waitMs };
+          log(C, "precheck skip", model, kid, "rem", Math.floor(rem), "need", need);
+          advance = true;
+          continue;
+        }
+      }
+      const payload = { model: meta0.id, messages, temperature: attempt > 1 ? 0 : temperature, max_tokens: outCap };
       if (needTools) {
         payload.tools = tools;
         payload.tool_choice = toolChoice;
         if (!noParallel) payload.parallel_tool_calls = true;
       }
       c.total++; c.busy++; c.lastUsed = Date.now(); ST.g.total++;
+      if (attempt === 0) hops++;
       const t0 = Date.now();
       const ctl = new AbortController();
       const timer = setTimeout(() => ctl.abort(), C.timeoutMs);
@@ -1366,9 +1510,9 @@ async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, 
       signal?.addEventListener("abort", onAbort, { once: true });
       let res, txt;
       try {
-        res = await fetch(GROQ_URL, {
+        res = await fetch(pdef.url || GROQ_URL, {
           method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}`, ...(pdef.headers || {}) },
           body: JSON.stringify(payload),
           signal: ctl.signal,
         });
@@ -1396,15 +1540,20 @@ async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, 
       const mkMeta = () => ({
         model, key: kid, ms,
         remTok: remTok !== null ? remTok : c.remTok, remReq: remReq !== null ? remReq : c.remReq,
-        fallbackFrom: model !== intended ? intended : null,
+        fallbackFrom: model !== intended && last ? intended : null,
       });
       const success = (data) => {
         noteOk(c, ms);
+        if (remTok === null && tpm) {
+          const u = data?.usage || {};
+          c.remTok = Math.max(0, (rem ?? tpm) - (u.total_tokens || (u.prompt_tokens || 0) + (u.completion_tokens || 0)));
+          c.remAt = Date.now();
+        }
         if (ST.g.activeModel && ST.g.activeModel !== model) {
           ST.g.lastSwitch = { from: ST.g.activeModel, to: model, at: iso(Date.now()), reason: last ? `${last.status}` : "priority/cooldown" };
         }
         ST.g.activeModel = model;
-        if (model !== intended) ST.g.fallbacks++;
+        if (model !== intended && last) ST.g.fallbacks++;
         return { data, model, meta: mkMeta() };
       };
 
@@ -1427,7 +1576,7 @@ async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, 
       const st = res.status;
       last = { status: st, message: msg };
 
-      if (st === 401 || st === 403) {
+      if (st === 401 || st === 402 || st === 403) {
         noteFail(c, "auth", msg); seen.auth++;
         ST.badKeys.set(kid, Date.now() + 30 * 60000); ST.dirty = true;
         advance = true;
@@ -1465,9 +1614,14 @@ async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, 
         noteFail(c, "rl", msg); seen.rl++;
         const wait = parseRetry(res.headers.get("retry-after"), msg);
         last.retryAfter = wait;
-        const lim = /tokens per minute[^.]*?Limit\s+(\d+)/i.exec(msg);
-        if (lim) ST.tpm.set(model, +lim[1]);
-        const cd = wait !== null && wait <= C.shortLimitMs ? wait + 200 : Math.min(Math.max(wait || 0, C.cooldownMs), 3600000);
+        const lim = /tokens per minute[^.]*?Limit\s+(\d+)(?:,\s*Used\s+(\d+))?/i.exec(msg);
+        if (lim) {
+          ST.tpm.set(model, +lim[1]);
+          if (lim[2] !== undefined) { c.remTok = Math.max(0, +lim[1] - +lim[2]); c.remAt = Date.now(); }
+        }
+        // per-minute limit = chhota cooldown (retry-after); per-day limit = lamba cooldown
+        const daily = /per day|per-day|\(TPD\)|\(RPD\)|free-models-per-day/i.test(msg);
+        const cd = daily ? Math.min(Math.max(wait || 0, C.cooldownMs), 3600000) : Math.min((wait ?? 15000) + 200, 70000);
         coolDown(c, cd, "rl", msg);
         advance = true;
         continue;
@@ -1496,6 +1650,7 @@ async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, 
   const nowT = Date.now();
   let rlLeft = Infinity;
   for (const c of ST.combos.values()) if (c.reason === "rl" && c.until > nowT) rlLeft = Math.min(rlLeft, c.until - nowT);
+  for (const w of capWaits.values()) rlLeft = Math.min(rlLeft, w);
   const retryMs = rlLeft !== Infinity ? rlLeft : last?.retryAfter || C.transientCooldownMs;
   // rate limit sabse important: Claude Code 429 + retry-after par khud wait karke retry karta hai
   if (seen.rl) throw new ProxyError(429, `Rate limited on all usable models/keys, retry shortly. Last: ${detail}`, "rate_limit_error", retryMs);

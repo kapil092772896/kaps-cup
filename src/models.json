@@ -1,0 +1,713 @@
+{
+ "_help": [
+  "Yahan se models add/remove karo - code badalne ki zaroorat nahi.",
+  "score = coding quality (0-100). Proxy score ke hisab se best-first order banata hai.",
+  "enabled:false ya paid:true = band (paid models ALLOW_PAID=1 env se chalu hote hain).",
+  "tpm = tokens/minute limit (optional; 429 se proxy khud seekh leta hai). tools:false = tool requests me skip.",
+  "Provider ki API key (providers.*.keys wale env var) na ho to uske saare models apne aap skip.",
+  "Proxy har provider ki live /models list se IDs verify karta hai; jo ID exist nahi karti wo skip hoti hai.",
+  "Model IDs best-effort hain, mere paas live verify karne ka tareeka nahi tha."
+ ],
+ "balance_pct": 50,
+ "providers": {
+  "groq": {
+   "url": "https://api.groq.com/openai/v1/chat/completions",
+   "models_url": "https://api.groq.com/openai/v1/models",
+   "keys": [
+    "GROQ_API_KEYS",
+    "GROQ_API_KEY"
+   ],
+   "note": "free tier"
+  },
+  "cerebras": {
+   "url": "https://api.cerebras.ai/v1/chat/completions",
+   "models_url": "https://api.cerebras.ai/v1/models",
+   "keys": [
+    "CEREBRAS_API_KEYS",
+    "CEREBRAS_API_KEY"
+   ],
+   "note": "free tier"
+  },
+  "nvidia": {
+   "url": "https://integrate.api.nvidia.com/v1/chat/completions",
+   "models_url": "https://integrate.api.nvidia.com/v1/models",
+   "keys": [
+    "NVIDIA_API_KEYS",
+    "NVIDIA_API_KEY"
+   ],
+   "note": "NVIDIA NIM free credits"
+  },
+  "mistral": {
+   "url": "https://api.mistral.ai/v1/chat/completions",
+   "models_url": "https://api.mistral.ai/v1/models",
+   "keys": [
+    "MISTRAL_API_KEYS",
+    "MISTRAL_API_KEY"
+   ],
+   "note": "Experiment plan"
+  },
+  "sambanova": {
+   "url": "https://api.sambanova.ai/v1/chat/completions",
+   "models_url": "https://api.sambanova.ai/v1/models",
+   "keys": [
+    "SAMBANOVA_API_KEYS",
+    "SAMBANOVA_API_KEY"
+   ],
+   "note": "free tier"
+  },
+  "openrouter": {
+   "url": "https://openrouter.ai/api/v1/chat/completions",
+   "models_url": "https://openrouter.ai/api/v1/models",
+   "keys": [
+    "OPENROUTER_API_KEYS",
+    "OPENROUTER_API_KEY"
+   ],
+   "headers": {
+    "HTTP-Referer": "https://kaps-cup.workers.dev",
+    "X-Title": "kaps-cup"
+   },
+   "note": ":free models free, baaki paid"
+  }
+ },
+ "models": [
+  {
+   "provider": "groq",
+   "id": "openai/gpt-oss-120b",
+   "score": 95,
+   "tpm": 8000
+  },
+  {
+   "provider": "groq",
+   "id": "moonshotai/kimi-k2-instruct-0905",
+   "score": 88,
+   "tpm": 10000
+  },
+  {
+   "provider": "groq",
+   "id": "qwen/qwen3.8-27b",
+   "score": 90,
+   "tpm": 8000
+  },
+  {
+   "provider": "groq",
+   "id": "llama-3.3-70b-versatile",
+   "score": 80,
+   "tpm": 12000
+  },
+  {
+   "provider": "groq",
+   "id": "qwen/qwen3-32b",
+   "score": 78,
+   "tpm": 6000
+  },
+  {
+   "provider": "groq",
+   "id": "openai/gpt-oss-20b",
+   "score": 75,
+   "tpm": 8000
+  },
+  {
+   "provider": "groq",
+   "id": "meta-llama/llama-4-maverick-17b-128e-instruct",
+   "score": 65,
+   "tpm": 6000
+  },
+  {
+   "provider": "groq",
+   "id": "meta-llama/llama-4-scout-17b-16e-instruct",
+   "score": 60,
+   "tpm": 30000
+  },
+  {
+   "provider": "groq",
+   "id": "llama-3.1-8b-instant",
+   "score": 45,
+   "tpm": 6000
+  },
+  {
+   "provider": "cerebras",
+   "id": "qwen-3-coder-480b",
+   "score": 97
+  },
+  {
+   "provider": "cerebras",
+   "id": "zai-glm-4.6",
+   "score": 91
+  },
+  {
+   "provider": "cerebras",
+   "id": "qwen-3-235b-a22b-instruct-2507",
+   "score": 90
+  },
+  {
+   "provider": "cerebras",
+   "id": "gpt-oss-120b",
+   "score": 94
+  },
+  {
+   "provider": "cerebras",
+   "id": "llama-3.3-70b",
+   "score": 78
+  },
+  {
+   "provider": "cerebras",
+   "id": "qwen-3-32b",
+   "score": 76
+  },
+  {
+   "provider": "cerebras",
+   "id": "llama3.1-8b",
+   "score": 40
+  },
+  {
+   "provider": "nvidia",
+   "id": "qwen/qwen3-coder-480b-a35b-instruct",
+   "score": 97
+  },
+  {
+   "provider": "nvidia",
+   "id": "deepseek-ai/deepseek-v3.2",
+   "score": 94
+  },
+  {
+   "provider": "nvidia",
+   "id": "deepseek-ai/deepseek-v3.1-terminus",
+   "score": 93
+  },
+  {
+   "provider": "nvidia",
+   "id": "deepseek-ai/deepseek-v3.1",
+   "score": 92
+  },
+  {
+   "provider": "nvidia",
+   "id": "openai/gpt-oss-120b",
+   "score": 92
+  },
+  {
+   "provider": "nvidia",
+   "id": "minimaxai/minimax-m2",
+   "score": 90
+  },
+  {
+   "provider": "nvidia",
+   "id": "moonshotai/kimi-k2-instruct-0905",
+   "score": 89
+  },
+  {
+   "provider": "nvidia",
+   "id": "moonshotai/kimi-k2-instruct",
+   "score": 88
+  },
+  {
+   "provider": "nvidia",
+   "id": "mistralai/devstral-2-123b-instruct-2512",
+   "score": 88
+  },
+  {
+   "provider": "nvidia",
+   "id": "qwen/qwen3-235b-a22b",
+   "score": 86
+  },
+  {
+   "provider": "nvidia",
+   "id": "qwen/qwen3-next-80b-a3b-instruct",
+   "score": 85
+  },
+  {
+   "provider": "nvidia",
+   "id": "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+   "score": 85
+  },
+  {
+   "provider": "nvidia",
+   "id": "nvidia/llama-3.3-nemotron-super-49b-v1.5",
+   "score": 82
+  },
+  {
+   "provider": "nvidia",
+   "id": "meta/llama-3.1-405b-instruct",
+   "score": 80
+  },
+  {
+   "provider": "nvidia",
+   "id": "qwen/qwen2.5-coder-32b-instruct",
+   "score": 80
+  },
+  {
+   "provider": "nvidia",
+   "id": "meta/llama-3.3-70b-instruct",
+   "score": 78
+  },
+  {
+   "provider": "nvidia",
+   "id": "openai/gpt-oss-20b",
+   "score": 74
+  },
+  {
+   "provider": "nvidia",
+   "id": "mistralai/codestral-22b-instruct-v0.1",
+   "score": 68
+  },
+  {
+   "provider": "nvidia",
+   "id": "meta/llama-4-maverick-17b-128e-instruct",
+   "score": 66
+  },
+  {
+   "provider": "nvidia",
+   "id": "mistralai/mistral-large-2-instruct",
+   "score": 70
+  },
+  {
+   "provider": "mistral",
+   "id": "devstral-medium-latest",
+   "score": 90
+  },
+  {
+   "provider": "mistral",
+   "id": "codestral-latest",
+   "score": 85
+  },
+  {
+   "provider": "mistral",
+   "id": "mistral-large-latest",
+   "score": 84
+  },
+  {
+   "provider": "mistral",
+   "id": "devstral-small-latest",
+   "score": 82
+  },
+  {
+   "provider": "mistral",
+   "id": "mistral-medium-latest",
+   "score": 80
+  },
+  {
+   "provider": "mistral",
+   "id": "magistral-medium-latest",
+   "score": 80
+  },
+  {
+   "provider": "mistral",
+   "id": "mistral-small-latest",
+   "score": 70
+  },
+  {
+   "provider": "mistral",
+   "id": "ministral-8b-latest",
+   "score": 45
+  },
+  {
+   "provider": "mistral",
+   "id": "open-mistral-nemo",
+   "score": 45
+  },
+  {
+   "provider": "sambanova",
+   "id": "DeepSeek-V3.1",
+   "score": 92
+  },
+  {
+   "provider": "sambanova",
+   "id": "gpt-oss-120b",
+   "score": 92
+  },
+  {
+   "provider": "sambanova",
+   "id": "Qwen3-235B",
+   "score": 86
+  },
+  {
+   "provider": "sambanova",
+   "id": "DeepSeek-R1-0528",
+   "score": 85
+  },
+  {
+   "provider": "sambanova",
+   "id": "Meta-Llama-3.3-70B-Instruct",
+   "score": 78
+  },
+  {
+   "provider": "sambanova",
+   "id": "Qwen3-32B",
+   "score": 76
+  },
+  {
+   "provider": "openrouter",
+   "id": "qwen/qwen3-coder:free",
+   "score": 96
+  },
+  {
+   "provider": "openrouter",
+   "id": "openai/gpt-oss-120b:free",
+   "score": 92
+  },
+  {
+   "provider": "openrouter",
+   "id": "deepseek/deepseek-chat-v3.1:free",
+   "score": 90
+  },
+  {
+   "provider": "openrouter",
+   "id": "minimax/minimax-m2:free",
+   "score": 88
+  },
+  {
+   "provider": "openrouter",
+   "id": "moonshotai/kimi-k2:free",
+   "score": 86
+  },
+  {
+   "provider": "openrouter",
+   "id": "qwen/qwen3-235b-a22b:free",
+   "score": 85
+  },
+  {
+   "provider": "openrouter",
+   "id": "deepseek/deepseek-r1-0528:free",
+   "score": 84
+  },
+  {
+   "provider": "openrouter",
+   "id": "nvidia/nemotron-3-super-120b-a12b:free",
+   "score": 84
+  },
+  {
+   "provider": "openrouter",
+   "id": "z-ai/glm-4.5-air:free",
+   "score": 82
+  },
+  {
+   "provider": "openrouter",
+   "id": "x-ai/grok-4-fast:free",
+   "score": 82
+  },
+  {
+   "provider": "openrouter",
+   "id": "poolside/laguna-m.1:free",
+   "score": 80
+  },
+  {
+   "provider": "openrouter",
+   "id": "mistralai/devstral-small-2505:free",
+   "score": 78
+  },
+  {
+   "provider": "openrouter",
+   "id": "meta-llama/llama-3.3-70b-instruct:free",
+   "score": 77
+  },
+  {
+   "provider": "openrouter",
+   "id": "meituan/longcat-flash-chat:free",
+   "score": 76
+  },
+  {
+   "provider": "openrouter",
+   "id": "openai/gpt-oss-20b:free",
+   "score": 74
+  },
+  {
+   "provider": "openrouter",
+   "id": "qwen/qwen3-30b-a3b:free",
+   "score": 70
+  },
+  {
+   "provider": "openrouter",
+   "id": "poolside/laguna-xs.2:free",
+   "score": 70
+  },
+  {
+   "provider": "openrouter",
+   "id": "mistralai/mistral-small-3.2-24b-instruct:free",
+   "score": 62
+  },
+  {
+   "provider": "openrouter",
+   "id": "nvidia/nemotron-nano-9b-v2:free",
+   "score": 55
+  },
+  {
+   "provider": "openrouter",
+   "id": "anthropic/claude-sonnet-4.5",
+   "score": 99,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "anthropic/claude-opus-4.1",
+   "score": 99,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "openai/gpt-5-codex",
+   "score": 98,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "openai/gpt-5",
+   "score": 98,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "google/gemini-2.5-pro",
+   "score": 96,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "qwen/qwen3-coder",
+   "score": 96,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "qwen/qwen3-coder-plus",
+   "score": 95,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "x-ai/grok-4",
+   "score": 95,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "z-ai/glm-4.6",
+   "score": 93,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "qwen/qwen3-max",
+   "score": 92,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "openai/gpt-oss-120b",
+   "score": 92,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "anthropic/claude-haiku-4.5",
+   "score": 90,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "deepseek/deepseek-chat-v3.1",
+   "score": 90,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "moonshotai/kimi-k2-0905",
+   "score": 90,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "minimax/minimax-m2",
+   "score": 90,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "z-ai/glm-4.5",
+   "score": 90,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "qwen/qwen3-235b-a22b-2507",
+   "score": 88,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "mistralai/devstral-medium",
+   "score": 88,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "openai/o4-mini",
+   "score": 88,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "mistralai/codestral-2508",
+   "score": 86,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "deepseek/deepseek-r1-0528",
+   "score": 86,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "qwen/qwen3-coder-flash",
+   "score": 85,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "x-ai/grok-code-fast-1",
+   "score": 85,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "google/gemini-2.5-flash",
+   "score": 85,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "x-ai/grok-4-fast",
+   "score": 84,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "nvidia/llama-3.3-nemotron-super-49b-v1.5",
+   "score": 82,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "mistralai/devstral-small",
+   "score": 80,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "nousresearch/hermes-4-405b",
+   "score": 80,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "openai/gpt-5-mini",
+   "score": 84,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "inception/mercury-coder",
+   "score": 78,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "meta-llama/llama-3.3-70b-instruct",
+   "score": 78,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "qwen/qwen3-32b",
+   "score": 76,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "openai/gpt-oss-20b",
+   "score": 74,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "arcee-ai/coder-large",
+   "score": 74,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "baidu/ernie-4.5-300b-a47b",
+   "score": 72,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "google/gemini-2.5-flash-lite",
+   "score": 70,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "openai/gpt-5-nano",
+   "score": 70,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "cohere/command-a",
+   "score": 70,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "meta-llama/llama-4-maverick",
+   "score": 68,
+   "paid": true,
+   "enabled": false
+  },
+  {
+   "provider": "openrouter",
+   "id": "tencent/hunyuan-a13b-instruct",
+   "score": 65,
+   "paid": true,
+   "enabled": false
+  }
+ ]
+}
