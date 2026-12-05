@@ -153,6 +153,7 @@ const ST = {
   combos: new Map(),    // "model|keyId" -> stats
   badKeys: new Map(),   // keyId -> until   (401/403)
   badModels: new Map(), // model -> until   (not found / decommissioned)
+  tpm: new Map(),       // model -> tokens/min limit (429 se seekha)
   g: { total: 0, ok: 0, fail: 0, fallbacks: 0, lastSwitch: null, activeModel: null, ms: 0, inTok: 0, outTok: 0, started: Date.now() },
   inflight: 0, kvAt: 0, dirty: false,
 };
@@ -1349,7 +1350,9 @@ async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, 
     for (let attempt = 0; attempt < C.maxAttempts && !advance; attempt++) {
       if (signal?.aborted) throw new ProxyError(499, "Client closed request", "api_error");
       const messages = build(scale, nudge);
-      const payload = { model, messages, temperature: attempt > 1 ? 0 : temperature, max_tokens: maxTokens };
+      const tpm = ST.tpm.get(model);
+      const capTok = tpm ? Math.max(512, Math.min(maxTokens, Math.floor(tpm * 0.35))) : maxTokens;
+      const payload = { model, messages, temperature: attempt > 1 ? 0 : temperature, max_tokens: capTok };
       if (needTools) {
         payload.tools = tools;
         payload.tool_choice = toolChoice;
@@ -1462,6 +1465,8 @@ async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, 
         noteFail(c, "rl", msg); seen.rl++;
         const wait = parseRetry(res.headers.get("retry-after"), msg);
         last.retryAfter = wait;
+        const lim = /tokens per minute[^.]*?Limit\s+(\d+)/i.exec(msg);
+        if (lim) ST.tpm.set(model, +lim[1]);
         const cd = wait !== null && wait <= C.shortLimitMs ? wait + 200 : Math.min(Math.max(wait || 0, C.cooldownMs), 3600000);
         coolDown(c, cd, "rl", msg);
         advance = true;
@@ -1487,13 +1492,15 @@ async function groqChat({ C, keys, models, build, tools, toolChoice, maxTokens, 
   }
 
   // ---- sab combos fail ----
-  const detail = String(last?.message || "no usable model/key combination").slice(0, 300);
-  if (seen.rl && !seen.other && !seen.auth) {
-    throw new ProxyError(429, `All models/keys are rate limited. Last: ${detail}`, "rate_limit_error", last?.retryAfter || C.transientCooldownMs);
-  }
-  if (seen.auth && !seen.rl && !seen.other) throw new ProxyError(401, `Groq auth failed for all keys: ${detail}`, "authentication_error");
+  const detail = String(last?.message || "no usable model/key combination").slice(0, 600);
+  const nowT = Date.now();
+  let rlLeft = Infinity;
+  for (const c of ST.combos.values()) if (c.reason === "rl" && c.until > nowT) rlLeft = Math.min(rlLeft, c.until - nowT);
+  const retryMs = rlLeft !== Infinity ? rlLeft : last?.retryAfter || C.transientCooldownMs;
+  // rate limit sabse important: Claude Code 429 + retry-after par khud wait karke retry karta hai
+  if (seen.rl) throw new ProxyError(429, `Rate limited on all usable models/keys, retry shortly. Last: ${detail}`, "rate_limit_error", retryMs);
+  if (seen.auth && !seen.other) throw new ProxyError(401, `Groq auth failed for all keys: ${detail}`, "authentication_error");
   if (last?.status === 400) throw new ProxyError(400, `Groq rejected the request: ${detail}`, "invalid_request_error");
-  if (seen.rl && !seen.other) throw new ProxyError(429, `All usable models/keys exhausted. Last: ${detail}`, "rate_limit_error", last?.retryAfter);
   if (last?.status === 500) throw new ProxyError(500, `Upstream error: ${detail}`, "api_error");
   throw new ProxyError(529, `All models/keys unavailable (${last?.status || "n/a"}): ${detail}`, "overloaded_error", C.transientCooldownMs);
 }
