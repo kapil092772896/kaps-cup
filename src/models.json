@@ -8,7 +8,7 @@
   "Proxy live /models fetch nahi karta (CPU bachane ke liye) - galat ID par 404 aane par wo model 30 min ke liye khud skip ho jata hai.",
   "Model IDs best-effort hain, mere paas live verify karne ka tareeka nahi tha."
  ],
- "balance_pct": 50,
+ "balance_pct": 100,
  "providers": {
   "groq": {
    "url": "https://api.groq.com/openai/v1/chat/completions",

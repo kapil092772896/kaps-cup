@@ -16,18 +16,16 @@
  *    MODEL_POOL        optional env override (comma list of refs) - models.json par bhaari
  *    <PROVIDER>_API_KEYS  OPENROUTER_API_KEYS, NVIDIA_API_KEYS, CEREBRAS_API_KEYS, MISTRAL_API_KEYS,
  *                      SAMBANOVA_API_KEYS (comma list). Key na ho to us provider ke models skip.
- *    MEMORY_KV         (KV binding) Execution Memory + Model Handoff yahan persist hota hai
- *                      (HEALTH_KV se bhi chalega; dono na ho to sirf isolate memory)
  *    MEMORY            "1" = server-side Execution Memory chalu (default BAND - CPU bachane ke liye;
  *                      memory PROJECT_MEMORY.md me local disk par rehti hai)
- *    MEMORY_FLUSH_MS   default 20000  (routine updates is gap par KV me likhe jaate hain;
+ *    MEMORY_FLUSH_MS   default 20000  (routine updates is gap par memory me likhe jaate hain;
  *                      model switch / task done / error / naya task turant likhe jaate hain)
  *    MEMORY_MAX_KB     default 200 (ek project ki memory ka hard size limit; upar jaane par purani history trim)
- *    MEMORY_TTL_DAYS   default 60 (idle project ki memory itne din baad KV se khud delete)
+ *    MEMORY_TTL_DAYS   default 60 (idle project ki memory itne din baad khud delete)
  *    HANDOFF_TURNS     default 2      (model switch ke baad kitne turns tak brief inject ho)
  *    MEMORY_BRIEF_CHARS default 1800  (handoff brief ka max size)
  *    ALLOW_PAID        "1" = models.json ke paid:true models chalu
- *    BALANCE_PCT       default 50 (models.json me bhi) - har model ko pehle itne % tak hi use karo
+ *    BALANCE_PCT       default 100 (models.json me bhi) = best model pehle aur usi par tike rehna; kam karoge to load models me failega
  *    MAX_HOPS          default 5 (ek request me max kitne model/key combos try honge)
  *    TARGET_MODEL      ab ignore hota hai (order models.json se); per-request header X-Target-Model chalta hai
  *    FAST_MODEL        default openai/gpt-oss-20b   (haiku/background calls)
@@ -41,7 +39,6 @@
  *    BACKOFF_BASE_MS   default 400 (exponential backoff + jitter)
  *    MAX_CONCURRENT    default 20  (ek isolate me parallel requests)
  *    STATUS_LINE       "0" = chat me status line band
- *    HEALTH_KV         (optional KV binding) cooldowns isolates ke beech share karne ke liye
  *    ALLOWED_TOOLS     default Bash,Read,Write,Edit,Glob,Grep,LS
  *    HISTORY_CHARS     default 10000
  *    TOOL_RESULT_CHARS default 2500
@@ -58,7 +55,7 @@
 
 import MODEL_FILE from "./models.json";
 
-const VERSION = "3.5.0";
+const VERSION = "3.6.0";
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -169,7 +166,7 @@ function errorFrom(e) {
 // Worker entry
 // ---------------------------------------------------------------------
 // ---------------------------------------------------------------------
-// Health / routing manager  (isolate memory + optional KV for sharing)
+// Health / routing manager  (sirf isolate memory - koi KV nahi)
 // ---------------------------------------------------------------------
 const ST = {
   combos: new Map(),    // "model|keyId" -> stats
@@ -177,10 +174,9 @@ const ST = {
   badModels: new Map(), // model -> until   (not found / decommissioned)
   tpm: new Map(),       // model -> tokens/min limit (429 se seekha)
   g: { total: 0, ok: 0, fail: 0, fallbacks: 0, lastSwitch: null, activeModel: null, ms: 0, inTok: 0, outTok: 0, started: Date.now() },
-  inflight: 0, kvAt: 0, dirty: false,
+  inflight: 0,
 };
 const MAX_COMBOS = 200;
-const KV_KEY = "kaps:cooldowns";
 const DEFAULT_POOL = "openai/gpt-oss-120b,qwen/qwen3.8-27b,llama-3.3-70b-versatile,openai/gpt-oss-20b";
 
 const maskKey = (k, i) => `k${i + 1}…${String(k).slice(-4)}`;
@@ -223,7 +219,7 @@ function comboState(c, now = Date.now()) {
   return "AVAILABLE";
 }
 function coolDown(c, ms, reason, err) {
-  c.until = Date.now() + ms; c.reason = reason; c.lastError = String(err || "").slice(0, 200); ST.dirty = true;
+  c.until = Date.now() + ms; c.reason = reason; c.lastError = String(err || "").slice(0, 200);
 }
 function noteOk(c, ms) {
   c.ok++; c.fails = 0; c.until = 0; c.reason = "";
@@ -243,33 +239,6 @@ function sweep() {
   for (const [id, c] of ST.combos) if (c.until < now && c.lastUsed < now - 6 * 3600000 && !c.busy) ST.combos.delete(id);
 }
 const backoff = (C, n) => Math.min(C.backoffMaxMs, C.backoffBaseMs * 2 ** n) * (0.5 + Math.random() * 0.5);
-
-async function kvLoad(env) {
-  if (!env.HEALTH_KV || Date.now() - ST.kvAt < 10000) return;
-  ST.kvAt = Date.now();
-  try {
-    const v = await env.HEALTH_KV.get(KV_KEY, "json");
-    if (!v) return;
-    for (const [id, u] of Object.entries(v.combos || {})) {
-      const p = id.lastIndexOf("|");
-      if (p < 0) continue;
-      const c = combo(id.slice(0, p), id.slice(p + 1));
-      if (u.until > c.until) { c.until = u.until; c.reason = u.reason || "rl"; }
-    }
-    for (const [k, u] of Object.entries(v.badKeys || {})) if (u > (ST.badKeys.get(k) || 0)) ST.badKeys.set(k, u);
-    for (const [k, u] of Object.entries(v.badModels || {})) if (u > (ST.badModels.get(k) || 0)) ST.badModels.set(k, u);
-  } catch {}
-}
-async function kvSave(env) {
-  if (!env.HEALTH_KV || !ST.dirty) return;
-  ST.dirty = false;
-  const now = Date.now();
-  const out = { combos: {}, badKeys: {}, badModels: {} };
-  for (const [id, c] of ST.combos) if (c.until > now) out.combos[id] = { until: c.until, reason: c.reason };
-  for (const [k, u] of ST.badKeys) if (u > now) out.badKeys[k] = u;
-  for (const [k, u] of ST.badModels) if (u > now) out.badModels[k] = u;
-  try { await env.HEALTH_KV.put(KV_KEY, JSON.stringify(out), { expirationTtl: 3600 }); } catch {}
-}
 
 // available (model,key) combos. Tier A = jinka usage < balance% (best-first), Tier B = baaki (kam used pehle).
 // Is tarah best model pehle 50% tak bharta hai, phir agla model, sab 50% ke baad hi 100% tak jaate hain.
@@ -392,7 +361,7 @@ function statusReport(C, keysBy) {
   const total = countKeys(keysBy);
   return {
     version: VERSION,
-    note: "Counters ek Worker isolate ke hain (restart/naye isolate par reset). Cooldowns HEALTH_KV se share hote hain agar bind kiya ho.",
+    note: "Counters ek Worker isolate ke hain (restart/naye isolate par reset).",
     uptime_s: Math.round((now - ST.g.started) / 1000),
     active_model: ST.g.activeModel,
     models_in_file: C.modelPool.length,
@@ -407,7 +376,6 @@ function statusReport(C, keysBy) {
     last_model_switch: ST.g.lastSwitch,
     avg_response_ms: ST.g.ok ? Math.round(ST.g.ms / ST.g.ok) : 0,
     tokens_used: { input: ST.g.inTok, output: ST.g.outTok, total: ST.g.inTok + ST.g.outTok },
-    kv_persistence: !!C.hasKv,
   };
 }
 function modelsReport(C, keysBy, all) {
@@ -464,7 +432,6 @@ export default {
       const a = adminAuth(request, env, url);
       if (a === 403) return anthropicError("Admin endpoints disabled: set ADMIN_TOKEN or PROXY_TOKEN.", 403);
       if (a !== 200) return anthropicError("Invalid admin token.", 401);
-      await kvLoad(env);
       const kb = getKeysBy(env, "", C);
       return json(path === "/proxy/status" ? statusReport(C, kb) : modelsReport(C, kb, url.searchParams.get("all") === "1"));
     }
@@ -505,7 +472,6 @@ export default {
     }
 
     sweep();
-    await kvLoad(env);
 
     const requestedModel = body.model || "claude-3-5-sonnet-20241022";
     const targetOverride = request.headers.get("X-Target-Model") || "";
@@ -524,7 +490,7 @@ export default {
         throw e;
       } finally {
         ST.inflight--;
-        if (ctx?.waitUntil) { ctx.waitUntil(kvSave(env)); if (mem) ctx.waitUntil(memSave(mem)); }
+        if (mem && ctx?.waitUntil) ctx.waitUntil(memSave(mem));
       }
     };
 
@@ -579,7 +545,7 @@ function buildCfg(env) {
     modelPool: pool,
     modelMeta: meta,
     mainModel: pool[0],
-    balance: Math.min(1, Math.max(0.05, num(env.BALANCE_PCT, MODEL_FILE?.balance_pct ?? 50) / 100)),
+    balance: Math.min(1, Math.max(0.05, num(env.BALANCE_PCT, MODEL_FILE?.balance_pct ?? 100) / 100)),
     maxHops: num(env.MAX_HOPS, 5),
     memory: env.MEMORY === "1",
     memFlushMs: num(env.MEMORY_FLUSH_MS, 20000),
@@ -611,7 +577,6 @@ function buildCfg(env) {
     backoffMaxMs: num(env.BACKOFF_MAX_MS, 4000),
     maxConcurrent: num(env.MAX_CONCURRENT, 20),
     statusLine: env.STATUS_LINE !== "0",
-    hasKv: !!env.HEALTH_KV,
     enforceMemory: env.ENFORCE_MEMORY !== "0",
     debug: env.DEBUG === "1",
   };
@@ -623,15 +588,15 @@ function buildCfg(env) {
 //  Model badal sakta hai, kaam wahin se aage badhta hai jahan pichla model chhod gaya.
 //  - Evidence-based: sab kuch Claude Code ke asli tool_use / tool_result traffic se aata hai
 //    (model ke "ho gaya" dawe se nahi). attempted -> completed -> verified alag track hote hain.
-//  - 7 logical JSON files ek hi KV value me (1 read / lazy 1 write per request). Export se alag files.
-//  - Storage: MEMORY_KV (ya HEALTH_KV) binding; na ho to isolate memory (persist nahi hota).
+//  - 7 logical JSON files ek hi document me. Export se alag files.
+//  - Storage: sirf isolate memory (persist nahi hota, koi KV nahi). Default band: MEMORY=1 se chalu.
 //  - Model injection sirf system message me (user ko kabhi nahi dikhta), sirf zaroorat par.
 // =====================================================================
 const MEM_SCHEMA = 1;
 const MEM_PREFIX = "kaps:mem:";
 const MEM_FILES = ["PROJECT_INDEX", "PROJECT_STATE", "EXECUTION_LOG", "TASK_REGISTRY", "DECISIONS", "MODEL_HANDOFF", "MEMORY_VERSION"];
 const MEMC = new Map();     // pk -> { doc, at, dirty, lastFlush, prevStr }
-const MEM_LOCAL = new Map(); // pk -> doc  (KV na ho to)
+const MEM_LOCAL = new Map(); // pk -> doc
 const MEM_STOP = new Set("the and for with this that from into your you are was were have has had not but can could should would please make add create update change use using need want just also then now new file files code project yes kar karo karna hai hain ko ka ki ke mein par aur ye wo isko usko abhi bhi nahi haan jo se me".split(" "));
 const FOLLOW_RE = /^\s*(ok(ay)?|yes|yep|haan|ha|han|continue|next|aage|proceed|go on|go ahead|thik hai|theek hai|done\??|retry|try again|phir se|fir se|aur|and|also|sahi hai|resume)\b/i;
 const BUGFIX_RE = /\b(bug|error|fix|broken|not working|doesn'?t work|fail(ed|s|ing)?|crash|issue|wrong|galat|kaam nahi|nahi chal|problem)\b/i;
@@ -645,7 +610,6 @@ const jacc = (a, b) => { if (!a.length || !b.length) return 0; const B = new Set
 const overlap = (q, k) => { if (!q.length || !k.length) return 0; const K = new Set(k); let i = 0; for (const x of q) if (K.has(x)) i++; return i / Math.sqrt(q.length * k.length); };
 const capList = (arr, n) => (arr.length > n ? arr.slice(arr.length - n) : arr);
 const pushUniq = (arr, v, n) => { if (!arr.includes(v)) arr.push(v); if (arr.length > n) arr.splice(0, arr.length - n); };
-const memKv = (env) => env.MEMORY_KV || env.HEALTH_KV || null;
 const slug = (s) => String(s || "project").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30) || "project";
 
 // ---------------- document model ----------------
@@ -694,11 +658,8 @@ function unpack(raw) {
 async function memLoad(env, C, proj) {
   const hit = MEMC.get(proj.pk);
   if (hit && (hit.dirty || Date.now() - hit.at < C.memCacheMs)) return hit;
-  let doc = null, prevStr = "", recovered = false;
-  const kv = memKv(env);
-  if (kv) {
-    try { const raw = await kv.get(MEM_PREFIX + proj.pk); if (raw) { const u = unpack(raw); doc = validateDoc(u.doc, proj.pk, proj.name, proj.cwd); prevStr = u.prevStr || ""; recovered = !!u.recovered; } } catch {}
-  } else doc = validateDoc(MEM_LOCAL.get(proj.pk) || null, proj.pk, proj.name, proj.cwd);
+  const prevStr = "", recovered = false;
+  const doc = validateDoc(MEM_LOCAL.get(proj.pk) || null, proj.pk, proj.name, proj.cwd);
   const ent = { doc: doc || newDoc(proj.pk, proj.name, proj.cwd), at: Date.now(), dirty: !doc, lastFlush: doc ? Date.now() : 0, prevStr, recovered };
   if (MEMC.size >= 20) for (const [k, v] of MEMC) if (!v.dirty) { MEMC.delete(k); break; }
   MEMC.set(proj.pk, ent);
@@ -772,11 +733,8 @@ async function memSave(m, force) {
     if (lvl > 0) shrinkDoc(ent.doc, lvl);
     ({ raw, d } = pack(ent.doc, lvl === 0 ? "" : ""));
   }
-  const kv = memKv(m.env);
   try {
-    // idle projects ki memory MEMORY_TTL_DAYS baad khud delete (har write TTL refresh karta hai)
-    if (kv) await kv.put(MEM_PREFIX + m.pk, raw, { expirationTtl: Math.max(60, Math.floor(m.C.memTtlDays * 86400)) });
-    else MEM_LOCAL.set(m.pk, ent.doc);
+    MEM_LOCAL.set(m.pk, ent.doc);
     ent.dirty = false; ent.lastFlush = Date.now(); ent.prevStr = d; ent.at = Date.now();
     return true;
   } catch { return false; }
@@ -1198,11 +1156,9 @@ function memFail(m, err) {
 
 // ---------------- admin: /proxy/memory ----------------
 async function memAdmin(request, env, C, url, path) {
-  const kv = memKv(env);
   const docs = new Map();
   for (const [pk, ent] of MEMC) docs.set(pk, ent.doc);
-  if (kv) { try { const l = await kv.list({ prefix: MEM_PREFIX }); for (const k of l.keys || []) { const pk = k.name.slice(MEM_PREFIX.length); if (docs.has(pk)) continue; const raw = await kv.get(k.name); const u = raw ? unpack(raw) : {}; if (u.doc) docs.set(pk, u.doc); } } catch {} }
-  else for (const [pk, d] of MEM_LOCAL) if (!docs.has(pk)) docs.set(pk, d);
+  for (const [pk, d] of MEM_LOCAL) if (!docs.has(pk)) docs.set(pk, d);
   const want = url.searchParams.get("project");
   const pick = () => { if (want) return docs.get(want) ? [want, docs.get(want)] : null; const all = [...docs.entries()].sort((a, b) => String(b[1].f.MEMORY_VERSION.updated).localeCompare(String(a[1].f.MEMORY_VERSION.updated))); return all[0] || null; };
   if (path === "/proxy/memory/reset") {
@@ -1210,7 +1166,6 @@ async function memAdmin(request, env, C, url, path) {
     const p = pick(); if (!p) return anthropicError("No such project.", 404);
     if (url.searchParams.get("confirm") !== "1") return anthropicError(`Add ?confirm=1 to delete memory of "${p[0]}" (irreversible).`, 400);
     MEMC.delete(p[0]); MEM_LOCAL.delete(p[0]);
-    if (kv) try { await kv.delete(MEM_PREFIX + p[0]); } catch {}
     return json({ deleted: p[0] });
   }
   if (path === "/proxy/memory/export") {
@@ -1227,7 +1182,7 @@ async function memAdmin(request, env, C, url, path) {
     return { project: pk, name: d.project.name, current_task: d.f.PROJECT_STATE.current_task, status: d.f.PROJECT_STATE.status, tasks: by, last_model: d.f.MODEL_HANDOFF.last_model, rev: d.rev, updated: d.f.MEMORY_VERSION.updated };
   });
   const p = want ? pick() : null;
-  return json({ persistence: kv ? "kv" : "isolate-memory (bind MEMORY_KV for persistence)", projects: list, ...(p ? { state: p[1].f.PROJECT_STATE, handoff: p[1].f.MODEL_HANDOFF } : {}) });
+  return json({ persistence: "isolate-memory", projects: list, ...(p ? { state: p[1].f.PROJECT_STATE, handoff: p[1].f.MODEL_HANDOFF } : {}) });
 }
 
 function handleModels(path) {
@@ -2237,7 +2192,7 @@ async function groqChat({ C, keys: keysBy, mem, models, build, tools, toolChoice
 
       if (st === 401 || st === 402 || st === 403) {
         noteFail(c, "auth", msg); seen.auth++;
-        ST.badKeys.set(kid, Date.now() + 30 * 60000); ST.dirty = true;
+        ST.badKeys.set(kid, Date.now() + 30 * 60000);
         advance = true;
         continue;
       }
@@ -2257,7 +2212,7 @@ async function groqChat({ C, keys: keysBy, mem, models, build, tools, toolChoice
       }
       if (st === 404 || (st === 400 && MODEL_GONE_RE.test(msg))) {
         noteFail(c, "gone", msg); seen.other++;
-        ST.badModels.set(model, Date.now() + 30 * 60000); ST.dirty = true;
+        ST.badModels.set(model, Date.now() + 30 * 60000);
         advance = true;
         continue;
       }
