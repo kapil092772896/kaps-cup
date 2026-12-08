@@ -5,7 +5,7 @@
   "enabled:false ya paid:true = band (paid models ALLOW_PAID=1 env se chalu hote hain).",
   "tpm = tokens/minute limit (optional; 429 se proxy khud seekh leta hai). tools:false = tool requests me skip.",
   "Provider ki API key (providers.*.keys wale env var) na ho to uske saare models apne aap skip.",
-  "Proxy har provider ki live /models list se IDs verify karta hai; jo ID exist nahi karti wo skip hoti hai.",
+  "Proxy live /models fetch nahi karta (CPU bachane ke liye) - galat ID par 404 aane par wo model 30 min ke liye khud skip ho jata hai.",
   "Model IDs best-effort hain, mere paas live verify karne ka tareeka nahi tha."
  ],
  "balance_pct": 50,

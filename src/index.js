@@ -18,7 +18,8 @@
  *                      SAMBANOVA_API_KEYS (comma list). Key na ho to us provider ke models skip.
  *    MEMORY_KV         (KV binding) Execution Memory + Model Handoff yahan persist hota hai
  *                      (HEALTH_KV se bhi chalega; dono na ho to sirf isolate memory)
- *    MEMORY            "0" = Execution Memory band
+ *    MEMORY            "1" = server-side Execution Memory chalu (default BAND - CPU bachane ke liye;
+ *                      memory PROJECT_MEMORY.md me local disk par rehti hai)
  *    MEMORY_FLUSH_MS   default 20000  (routine updates is gap par KV me likhe jaate hain;
  *                      model switch / task done / error / naya task turant likhe jaate hain)
  *    MEMORY_MAX_KB     default 200 (ek project ki memory ka hard size limit; upar jaane par purani history trim)
@@ -27,8 +28,7 @@
  *    MEMORY_BRIEF_CHARS default 1800  (handoff brief ka max size)
  *    ALLOW_PAID        "1" = models.json ke paid:true models chalu
  *    BALANCE_PCT       default 50 (models.json me bhi) - har model ko pehle itne % tak hi use karo
- *    MAX_HOPS          default 12 (ek request me max kitne model/key combos try honge)
- *    CATALOG_TTL_MS    default 3600000 (provider /models list ka cache)
+ *    MAX_HOPS          default 5 (ek request me max kitne model/key combos try honge)
  *    TARGET_MODEL      ab ignore hota hai (order models.json se); per-request header X-Target-Model chalta hai
  *    FAST_MODEL        default openai/gpt-oss-20b   (haiku/background calls)
  *    FALLBACK_MODELS   extra fallback models (comma separated, pool ke baad)
@@ -43,7 +43,7 @@
  *    STATUS_LINE       "0" = chat me status line band
  *    HEALTH_KV         (optional KV binding) cooldowns isolates ke beech share karne ke liye
  *    ALLOWED_TOOLS     default Bash,Read,Write,Edit,Glob,Grep,LS
- *    HISTORY_CHARS     default 16000
+ *    HISTORY_CHARS     default 10000
  *    TOOL_RESULT_CHARS default 2500
  *    MAX_OUTPUT_TOKENS default 6000
  *    MAX_CONTINUES     default 3
@@ -58,7 +58,7 @@
 
 import MODEL_FILE from "./models.json";
 
-const VERSION = "3.3.1";
+const VERSION = "3.5.0";
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -103,6 +103,12 @@ const isAbs = (p) => /^(?:[A-Za-z]:)?\//.test(p) || p.startsWith("~");
 const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const stripReminders = (s) => String(s || "").replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, "");
 const stripLineNos = (s) => String(s || "").replace(/^\s*\d+[→\t|]\s?/gm, "");
+const sigPart = (v) => (typeof v === "string" ? (v.length > 160 ? v.length + ":" + v.slice(0, 64) + "~" + v.slice(-64) : v) : JSON.stringify(v));
+function sigOf(name, input) {
+  let s = name;
+  for (const k in input) s += "|" + k + "=" + sigPart(input[k]);
+  return s;
+}
 const log = (C, ...a) => { if (C.debug) console.log("[proxy]", ...a); };
 
 function clip(s, max) {
@@ -141,7 +147,6 @@ function pureUserPrompt(content, max = 4000) {
   return stripReminders(txt).trim().slice(0, max);
 }
 
-const estimateTokens = (obj) => Math.ceil(JSON.stringify(obj || {}).length / 3.6);
 
 function json(obj, status = 200, extra = {}) {
   return new Response(JSON.stringify(obj), {
@@ -170,7 +175,6 @@ const ST = {
   combos: new Map(),    // "model|keyId" -> stats
   badKeys: new Map(),   // keyId -> until   (401/403)
   badModels: new Map(), // model -> until   (not found / decommissioned)
-  cat: new Map(),       // provider -> {ids:Set, at}  (live /models catalog)
   tpm: new Map(),       // model -> tokens/min limit (429 se seekha)
   g: { total: 0, ok: 0, fail: 0, fallbacks: 0, lastSwitch: null, activeModel: null, ms: 0, inTok: 0, outTok: 0, started: Date.now() },
   inflight: 0, kvAt: 0, dirty: false,
@@ -197,39 +201,9 @@ const kidsOf = (keysBy) => Object.fromEntries(Object.entries(keysBy).map(([p, ks
 const mm = (C, ref) => C.modelMeta.get(ref) || { provider: "groq", id: ref, ref };
 const countKeys = (keysBy) => Object.values(keysBy).reduce((n, k) => n + k.length, 0);
 
-// provider key hai + (catalog mila hai to) model catalog me hai
+// sirf wahi models jinke provider ki API key maujood hai (models.json par seedha bharosa, live /models fetch nahi)
 function usableRefs(C, keysBy) {
-  return C.modelPool.filter((ref) => {
-    const m = mm(C, ref);
-    if (!keysBy[m.provider]?.length) return false;
-    const cat = ST.cat.get(m.provider);
-    return !(cat && cat.ids.size && !cat.ids.has(m.id));
-  });
-}
-// provider ki live model list (1 ghanta cache) - galat/band model IDs apne aap skip
-async function ensureCatalogs(C, keysBy) {
-  const now = Date.now();
-  const jobs = [];
-  for (const [p, ks] of Object.entries(keysBy)) {
-    const def = C.providers[p];
-    if (!def?.models_url) continue;
-    const cur = ST.cat.get(p);
-    if (cur && now - cur.at < C.catalogTtlMs) continue;
-    jobs.push((async () => {
-      const ctl = new AbortController();
-      const t = setTimeout(() => ctl.abort(), 3500);
-      try {
-        const r = await fetch(def.models_url, { headers: { Authorization: `Bearer ${ks[0]}` }, signal: ctl.signal });
-        if (!r.ok) throw new Error("catalog " + r.status);
-        const j = await r.json();
-        const ids = new Set((j.data || j.models || []).map((m) => m.id || m.name).filter(Boolean));
-        ST.cat.set(p, { ids, at: ids.size ? Date.now() : Date.now() - C.catalogTtlMs + 300000 });
-      } catch {
-        ST.cat.set(p, { ids: cur?.ids || new Set(), at: Date.now() - C.catalogTtlMs + 300000 }); // 5 min baad retry
-      } finally { clearTimeout(t); }
-    })());
-  }
-  if (jobs.length) await Promise.all(jobs);
+  return C.modelPool.filter((ref) => keysBy[mm(C, ref).provider]?.length);
 }
 
 function combo(model, kid) {
@@ -426,7 +400,7 @@ function statusReport(C, keysBy) {
     available_models: avail,
     cooldown_models: rows.filter((r) => !avail.includes(r.model)),
     balance_pct: Math.round(C.balance * 100),
-    providers: Object.fromEntries(Object.entries(keysBy).map(([p, ks]) => [p, { keys: ks.length, models: pool.filter((m) => mm(C, m).provider === p).length, catalog: ST.cat.get(p)?.ids.size ? "verified" : "unknown" }])),
+    providers: Object.fromEntries(Object.entries(keysBy).map(([p, ks]) => [p, { keys: ks.length, models: pool.filter((m) => mm(C, m).provider === p).length }])),
     api_keys: { total, available: Object.values(kidsBy).flat().filter((k) => !(ST.badKeys.get(k) > now)).length },
     requests: { total: ST.g.total, successful: ST.g.ok, failed: ST.g.fail, inflight: ST.inflight },
     fallback_count: ST.g.fallbacks,
@@ -492,7 +466,6 @@ export default {
       if (a !== 200) return anthropicError("Invalid admin token.", 401);
       await kvLoad(env);
       const kb = getKeysBy(env, "", C);
-      await ensureCatalogs(C, kb);
       return json(path === "/proxy/status" ? statusReport(C, kb) : modelsReport(C, kb, url.searchParams.get("all") === "1"));
     }
 
@@ -501,9 +474,9 @@ export default {
 
     // token counter (no Groq tokens used)
     if (path.includes("/count_tokens")) {
-      let b = {};
-      try { b = await request.json(); } catch {}
-      return json({ input_tokens: estimateTokens(b) });
+      let t = "";
+      try { t = await request.text(); } catch {}
+      return json({ input_tokens: Math.ceil(t.length / 3.6) });
     }
 
     if (request.method !== "POST") {
@@ -521,8 +494,8 @@ export default {
     const keys = getKeysBy(env, clientKey, C);
     if (!countKeys(keys)) return anthropicError("No provider API key found (GROQ_API_KEYS / OPENROUTER_API_KEYS / ... missing in Worker secrets).", 401);
 
-    let body;
-    try { body = await request.json(); } catch { return anthropicError("Invalid JSON body.", 400); }
+    let body, inTok = 1;
+    try { const raw = await request.text(); inTok = Math.ceil(raw.length / 3.6); body = JSON.parse(raw); } catch { return anthropicError("Invalid JSON body.", 400); }
     if (!body || typeof body !== "object" || !Array.isArray(body.messages)) {
       return anthropicError("Invalid request: 'messages' array is required.", 400);
     }
@@ -533,7 +506,6 @@ export default {
 
     sweep();
     await kvLoad(env);
-    await ensureCatalogs(C, keys);
 
     const requestedModel = body.model || "claude-3-5-sonnet-20241022";
     const targetOverride = request.headers.get("X-Target-Model") || "";
@@ -558,7 +530,7 @@ export default {
 
     if (body.stream) {
       const hdr = { "X-Proxy-Status": "streaming", "X-Active-Model": ST.g.activeModel || C.mainModel };
-      return streamResponse(job, requestedModel, ctx, body, ac, hdr);
+      return streamResponse(job, requestedModel, ctx, inTok, ac, hdr);
     }
 
     try {
@@ -574,7 +546,16 @@ export default {
   },
 };
 
+const CFG_CACHE = new WeakMap();
 function cfg(env) {
+  if (env && typeof env === "object") {
+    let c = CFG_CACHE.get(env);
+    if (!c) { c = buildCfg(env); CFG_CACHE.set(env, c); }
+    return c;
+  }
+  return buildCfg(env || {});
+}
+function buildCfg(env) {
   const num = (v, d) => (v !== undefined && v !== null && v !== "" && Number.isFinite(+v) ? +v : d);
   const list = (v, d) => String(v ?? d).split(",").map((s) => s.trim()).filter(Boolean);
   const providers = MODEL_FILE?.providers && Object.keys(MODEL_FILE.providers).length
@@ -599,9 +580,8 @@ function cfg(env) {
     modelMeta: meta,
     mainModel: pool[0],
     balance: Math.min(1, Math.max(0.05, num(env.BALANCE_PCT, MODEL_FILE?.balance_pct ?? 50) / 100)),
-    maxHops: num(env.MAX_HOPS, 12),
-    catalogTtlMs: num(env.CATALOG_TTL_MS, 3600000),
-    memory: env.MEMORY !== "0",
+    maxHops: num(env.MAX_HOPS, 5),
+    memory: env.MEMORY === "1",
     memFlushMs: num(env.MEMORY_FLUSH_MS, 20000),
     memCacheMs: num(env.MEMORY_CACHE_MS, 30000),
     handoffTurns: num(env.HANDOFF_TURNS, 2),
@@ -614,7 +594,7 @@ function cfg(env) {
     allowedTools: new Set(list(env.ALLOWED_TOOLS, "Bash,Read,Write,Edit,Glob,Grep,LS")),
     workspaceDirs: list(env.WORKSPACE_DIRS, "project,projects,htdocs,www"),
     maxOut: num(env.MAX_OUTPUT_TOKENS, 6000),
-    historyChars: num(env.HISTORY_CHARS, 16000),
+    historyChars: num(env.HISTORY_CHARS, 10000),
     toolResultChars: num(env.TOOL_RESULT_CHARS, 2500),
     blueprintChars: num(env.BLUEPRINT_CHARS, 2500),
     claudeMdChars: num(env.CLAUDE_MD_CHARS, 1200),
@@ -1290,7 +1270,7 @@ function buildMessage(r, model) {
   };
 }
 
-function streamResponse(job, model, ctx, body, ac, hdr = {}) {
+function streamResponse(job, model, ctx, inTok, ac, hdr = {}) {
   const { readable, writable } = new TransformStream();
   const writer = writable.getWriter();
   const enc = new TextEncoder();
@@ -1309,7 +1289,7 @@ function streamResponse(job, model, ctx, body, ac, hdr = {}) {
         message: {
           id: "msg_" + uid(""), type: "message", role: "assistant", content: [], model,
           stop_reason: null, stop_sequence: null,
-          usage: { input_tokens: estimateTokens(body), output_tokens: 1 },
+          usage: { input_tokens: inTok, output_tokens: 1 },
         },
       });
       // keep-alive: lambe tasks / retries me connection zinda rahe
@@ -1345,9 +1325,7 @@ async function emitBlocks(send, r) {
   const text = r.text || (r.calls.length ? "" : "Done.");
   if (text) {
     await send("content_block_start", { type: "content_block_start", index: idx, content_block: { type: "text", text: "" } });
-    for (let k = 0; k < text.length; k += 120) {
-      await send("content_block_delta", { type: "content_block_delta", index: idx, delta: { type: "text_delta", text: text.slice(k, k + 120) } });
-    }
+    await send("content_block_delta", { type: "content_block_delta", index: idx, delta: { type: "text_delta", text } });
     await send("content_block_stop", { type: "content_block_stop", index: idx });
     idx++;
   }
@@ -1378,10 +1356,19 @@ function detectNoise(sysLower, lowerLast) {
   return null;
 }
 
+function lastMsgText(m) {
+  const c = m?.content;
+  if (typeof c === "string") return c.slice(0, 3000);
+  if (!Array.isArray(c)) return "";
+  let o = "";
+  for (const b of c) if (b?.type === "text" && typeof b.text === "string") o += b.text.slice(0, 3000) + "\n";
+  return o;
+}
+
 async function runProxy({ body, env, C, keys, requestedModel, targetOverride, signal, mem }) {
   const msgs = Array.isArray(body.messages) ? body.messages : [];
   const rawSys = extractText(body.system);
-  const lastText = stripReminders(extractText(msgs[msgs.length - 1]?.content)).trim().toLowerCase();
+  const lastText = stripReminders(lastMsgText(msgs[msgs.length - 1])).trim().toLowerCase();
 
   // 0 Groq tokens: background noise
   const noise = detectNoise(rawSys.toLowerCase(), lastText);
@@ -1402,7 +1389,7 @@ async function runProxy({ body, env, C, keys, requestedModel, targetOverride, si
 
 // tools nahi hain (title, summary, compaction, normal SDK use) -> seedha chat
 async function plainChat({ msgs, rawSys, C, keys, models, maxTokens, body, signal }) {
-  const groups = toGroups(msgs);
+  const groups = toGroups(tailMsgs(msgs));
   const build = (scale) => {
     const { messages } = buildHistory(groups, C.historyChars * 1.5 * scale, C.toolResultChars * scale, "");
     const sys = clip(rawSys, 6000);
@@ -1434,6 +1421,7 @@ async function runAgent({ body, msgs, rawSys, C, keys, models, maxTokens, signal
   const defs = buildTools(body.tools, C);
   const defsByName = new Map(defs.map((d) => [d.name, d]));
   const gTools = defs.map((d) => ({ type: "function", function: { name: d.name, description: d.description, parameters: d.schema } }));
+  const toolsLen = JSON.stringify(gTools).length; // ek baar per request (retry/nudge loop me dobara nahi)
 
   let toolChoice = step.toolChoice;
   const tcl = body.tool_choice;
@@ -1442,7 +1430,7 @@ async function runAgent({ body, msgs, rawSys, C, keys, models, maxTokens, signal
   else if (tcl?.type === "any" && toolChoice === "auto") toolChoice = "required";
 
   const system = buildSystem({ proj, step, S, claudeMd, C, isAction });
-  const groups = toGroups(msgs);
+  const groups = toGroups(tailMsgs(msgs));
   const build = (scale, nudges) => {
     const { messages, dropped } = buildHistory(groups, C.historyChars * scale, C.toolResultChars * scale, taskPrompt);
     if (mem) mem.trimmed = dropped > 0;
@@ -1461,7 +1449,7 @@ async function runAgent({ body, msgs, rawSys, C, keys, models, maxTokens, signal
 
   while (true) {
     const { data, meta } = await groqChat({
-      C, keys, mem, models,
+      C, keys, mem, models, toolsLen,
       build: (scale, extra) => build(scale, [...nudges, ...(extra ? [{ role: "user", content: extra }] : [])]),
       tools: gTools, toolChoice: curChoice, maxTokens, temperature: C.temperature, signal,
     });
@@ -1519,11 +1507,10 @@ function scan(msgs) {
     lsResults: [], lastResult: null, sig: new Map(), modified: [],
   };
 
-  for (let i = 0; i < msgs.length; i++) {
-    if (msgs[i].role === "user") {
-      const p = pureUserPrompt(msgs[i].content);
-      if (p) { S.prompts.push(p); S.lastUserIdx = i; }
-    }
+  for (let i = msgs.length - 1, n = 0; i >= 0 && n < 6; i--) {   // sirf aakhri 6 real prompts chahiye
+    if (msgs[i].role !== "user") continue;
+    const p = pureUserPrompt(msgs[i].content);
+    if (p) { S.prompts.unshift(p); if (n === 0) S.lastUserIdx = i; n++; }
   }
 
   for (let i = 0; i < msgs.length; i++) {
@@ -1534,24 +1521,26 @@ function scan(msgs) {
     if (m.role === "user") {
       for (const b of m.content) {
         if (b.type !== "tool_result") continue;
-        const text = extractText(b.content);
-        const lower = text.toLowerCase();
         const call = S.idToCall.get(b.tool_use_id) || {};
         const p = (call.path || "").toLowerCase();
+        const cmd = call.name === "Bash" ? String(call.input?.command || "") : "";
+        const isLs = call.name === "Bash" && /^\s*(?:cd\s+[^&;]+(?:&&|;)\s*)?(?:ls|dir)\b/i.test(cmd);
+        const isList = isLs || call.name === "LS" || call.name === "Glob" || (call.name === "Bash" && /\b(?:find|tree)\b/i.test(cmd));
+        const isSpecial = call.name === "Read" && (p.endsWith("prompt.txt") || p.endsWith("project_memory.md"));
+        const needText = isList || isSpecial;           // baaki (bade) tool outputs ko chhoote hi nahi
+        const text = needText ? extractText(b.content) : "";
 
-        if (lower.includes("prompt.txt")) S.hasPromptTxt = true;
-        if (p.endsWith("prompt.txt") && call.name === "Read" && !b.is_error && text.length > 50) {
-          S.promptContent = stripLineNos(text).replace(/\s+/g, " ").slice(0, 4000);
+        if (isList && /prompt\.txt/i.test(text)) S.hasPromptTxt = true;
+        if (isSpecial && p.endsWith("prompt.txt") && !b.is_error && text.length > 50) {
+          S.promptContent = stripLineNos(text.slice(0, 12000)).replace(/\s+/g, " ").slice(0, 4000);
         }
-        if (p.endsWith("project_memory.md") && call.name === "Read") {
-          const missing = (b.is_error || text.length < 300) && /does not exist|no such file|enoent|not found/i.test(lower.slice(0, 200));
+        if (isSpecial && p.endsWith("project_memory.md")) {
+          const missing = (b.is_error || text.length < 300) && /does not exist|no such file|enoent|not found/i.test(text.slice(0, 200));
           if (missing) S.mem.missing = true;
-          else { S.mem.missing = false; S.memContent = stripLineNos(text).replace(/\s+/g, " ").slice(0, 700); }
+          else { S.mem.missing = false; S.memContent = stripLineNos(text.slice(0, 6000)).replace(/\s+/g, " ").slice(0, 700); }
         }
-        if (call.name === "Bash" && /^\s*(?:cd\s+[^&;]+(?:&&|;)\s*)?(?:ls|dir)\b/i.test(call.input?.command || "")) {
-          S.lsResults.push(text);
-        }
-        S.lastResult = { isError: !!b.is_error, text, name: call.name, path: call.path || "", idx: i };
+        if (isLs) S.lsResults.push(text);
+        S.lastResult = { isError: !!b.is_error, text: needText ? text : null, raw: b.content, name: call.name, path: call.path || "", idx: i };
       }
     } else if (m.role === "assistant") {
       for (const b of m.content) {
@@ -1563,7 +1552,7 @@ function scan(msgs) {
         S.idToCall.set(b.id, { name: b.name, input, path: raw });
         if (raw) S.touched.push(raw);
         if (cur) {
-          const sig = b.name + JSON.stringify(input);
+          const sig = sigOf(b.name, input);
           S.sig.set(sig, (S.sig.get(sig) || 0) + 1);
           S.turn.calls++;
         }
@@ -1601,6 +1590,8 @@ function scan(msgs) {
       }
     }
   }
+  const lr = S.lastResult;   // sirf aakhri result ka text (bada ho to head+tail clip)
+  if (lr && lr.text === null) lr.text = clip(extractText(lr.raw), 6000);
   return S;
 }
 
@@ -1880,7 +1871,7 @@ function processCalls(raw, defsByName, S, proj, msgsLen) {
       call = { name: "Read", input: { file_path: fp } };
     }
 
-    const sig = call.name + JSON.stringify(call.input);
+    const sig = sigOf(call.name, call.input);
     if (seen.has(sig)) { dropped.push("duplicate call in same reply."); continue; }
     seen.add(sig);
 
@@ -1913,6 +1904,8 @@ function processCalls(raw, defsByName, S, proj, msgsLen) {
 // ---------------------------------------------------------------------
 // History: Anthropic messages -> OpenAI messages (groups, budget, trimming)
 // ---------------------------------------------------------------------
+const TAIL_MSGS = 40; // budget (HISTORY_CHARS) se zyada purani history kabhi use nahi hoti, to usko convert hi kyun karna
+const tailMsgs = (msgs) => (msgs.length > TAIL_MSGS ? msgs.slice(-TAIL_MSGS) : msgs);
 function toGroups(msgs) {
   const groups = [];
   for (let i = 0; i < msgs.length; i++) {
@@ -1965,6 +1958,7 @@ function clipGroup(g, toolLim, old) {
         const out = { ...m, content: m.content ? clip(m.content, old ? 1200 : 3000) : m.content };
         if (m.tool_calls && old) {
           out.tool_calls = m.tool_calls.map((tc) => {
+            if ((tc.function.arguments || "").length <= 700) return tc;
             const a = safeJson(tc.function.arguments, null);
             if (!a) return tc;
             for (const k of Object.keys(a)) {
@@ -1982,17 +1976,37 @@ function clipGroup(g, toolLim, old) {
 
 function groupSize(g) {
   let n = 0;
-  for (const m of g.msgs) n += (m.content ? m.content.length : 0) + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0);
+  for (const m of g.msgs) {
+    n += m.content ? m.content.length : 0;
+    if (m.tool_calls) for (const tc of m.tool_calls) n += (tc.function.arguments?.length || 0) + (tc.function.name?.length || 0) + 60;
+  }
   return n;
+}
+// messages ka andaza (stringify ke bina): content + tool_call args + JSON escaping overhead
+function approxChars(messages) {
+  let n = 0;
+  for (const m of messages) {
+    n += (typeof m.content === "string" ? m.content.length : 0) + 30;
+    if (m.tool_calls) for (const tc of m.tool_calls) n += (tc.function.arguments?.length || 0) + (tc.function.name?.length || 0) + 60;
+  }
+  return Math.ceil(n * 1.1);
 }
 
 function buildHistory(groups, budget, toolLim, prompt) {
   const n = groups.length;
-  const clipped = groups.map((g, k) => clipGroup(g, k >= n - 2 ? toolLim : Math.floor(toolLim / 2), k < n - 2));
+  const mk = groups._memo || (groups._memo = new Map());
+  let memo = mk.get(toolLim);
+  if (!memo) {
+    const cl = groups.map((g, k) => clipGroup(g, k >= n - 2 ? toolLim : Math.floor(toolLim / 2), k < n - 2));
+    memo = { clipped: cl, sizes: cl.map(groupSize) };
+    if (mk.size >= 8) mk.clear();
+    mk.set(toolLim, memo);
+  }
+  const { clipped, sizes } = memo;
   const chosen = [];
   let used = 0;
   for (let k = clipped.length - 1; k >= 0; k--) {
-    const sz = groupSize(clipped[k]);
+    const sz = sizes[k];
     if (chosen.length && used + sz > budget) break;
     chosen.unshift(clipped[k]);
     used += sz;
@@ -2051,7 +2065,7 @@ function parseFailedGeneration(fg, names) {
 
 const MODEL_GONE_RE = /(model[^.]{0,60}(not found|does not exist|decommission|deprecated|not supported|no access|not available))|(decommission)|model_not_found/i;
 
-async function groqChat({ C, keys: keysBy, mem, models, build, tools, toolChoice, maxTokens, temperature, signal }) {
+async function groqChat({ C, keys: keysBy, mem, models, build, tools, toolChoice, maxTokens, temperature, signal, toolsLen: toolsLenIn }) {
   const deadline = Date.now() + C.maxWaitMs;
   const toolNames = (tools || []).map((t) => t.function.name);
   const needTools = !!(tools?.length && toolChoice !== "none");
@@ -2062,7 +2076,7 @@ async function groqChat({ C, keys: keysBy, mem, models, build, tools, toolChoice
   let scale = 1, nudge = null, last = null, noParallel = false, holds = 0, guard = 0;
   const capIds = [];            // capacity ki wajah se is request me chhode gaye combos
   const capWaits = new Map();   // id -> ms jab tak itne tokens wapas aa jayen
-  const toolsLen = needTools ? JSON.stringify(tools).length : 0;
+  const toolsLen = needTools ? (toolsLenIn ?? JSON.stringify(tools).length) : 0;
   const intended = models[0];
 
   while (guard++ < 400) {
@@ -2119,7 +2133,7 @@ async function groqChat({ C, keys: keysBy, mem, models, build, tools, toolChoice
       const hand = mem ? memBrief(mem, model, last) : null;
       const mk = (sc) => { const ms = build(sc, nudge); return hand ? injectBrief(ms, hand.text) : ms; };
       let messages = mk(useScale);
-      const estIn = () => Math.ceil((JSON.stringify(messages).length + toolsLen) / 3.2) + 50;
+      const estIn = () => Math.ceil((approxChars(messages) + toolsLen) / 3.2) + 50;
       // ---- PRE-CHECK: request bhejne se pehle dekho ki is model me itne token bache hain ya nahi ----
       const rem = remainingTok(model, c, C);
       if (rem !== null) {
